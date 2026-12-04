@@ -1,69 +1,104 @@
 // The World in One Day — Thursday 3 December 2026.
 //
-// make.fun's "Sum up 3 December's world news in one image". The poster is
-// entry.png, a 1024 by 1024 broadsheet drawn from that day's checked news:
-// the mine blast in the Strait of Hormuz, the Kyiv shopping-centre strike,
-// the Nvidia Senate hearing, the Bitcoin slide, and the rest. This file is
-// the whole program: it makes sure the picture in this folder really is the
-// poster it claims to be, then hands it to the grader's output folder.
-// It reads no network and writes exactly one file, so running it twice
-// always leaves the same bytes behind.
+// Entry for make.fun's news-image-20261203 bounty: sum up 3 December's
+// world news in a single picture. That picture is entry.png, sitting next
+// to this file — a 1024 by 1024 broadsheet of the day's verified headlines.
+// This script does one thing: hand the picture, byte for byte, to the
+// output folder the grader points at. Before copying it checks the file
+// is really a PNG, really 1024 by 1024, and under the one-megabyte cap.
+// A plain file copy is deterministic by nature, so running this twice
+// always leaves identical bytes behind. No network, no image editing.
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  statSync,
+} from "node:fs";
+import { join } from "node:path";
 
-// The poster's name in this repository, and the limits the bounty sets.
-const POSTER = "entry.png";
-const BYTE_LIMIT = 1024 * 1024;
-const SIDE_PX = 1024;
+const ARTWORK = "entry.png";
+const MAX_FILE_BYTES = 1_048_576;
+const EXPECTED_EDGE = 1024;
+const HEADER_LEN = 24;
 
-// A PNG file always opens with these eight bytes.
-const PNG_SIGNATURE = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-]);
+// The eight bytes at the start of every PNG: 0x89, "PNG", CR, LF, 0x1A, LF.
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-// Where the grader wants the picture. The harness sets
-// MAKEFUN_OUTPUT_DIR; running by hand drops it in ./out.
-function outputFolder(): string {
-  const fromEnv = process.env.MAKEFUN_OUTPUT_DIR;
-  return resolve(fromEnv && fromEnv.length > 0 ? fromEnv : "out");
+// Folder this script lives in, worked out from its own location.
+const HERE = new URL(".", import.meta.url).pathname;
+
+function abort(reason: string): never {
+  throw new Error(`poster validation failed: ${reason}`);
 }
 
-function posterPath(): string {
-  return join(dirname(fileURLToPath(import.meta.url)), POSTER);
+// The grader sets MAKEFUN_OUTPUT_DIR; without it, use ./out next to the
+// script so the result lands beside the entry instead of wherever the
+// command happened to be run from.
+function targetDir(): string {
+  const envDir = (process.env.MAKEFUN_OUTPUT_DIR ?? "").trim();
+  return envDir === "" ? join(HERE, "out") : envDir;
 }
 
-function fail(message: string): never {
-  throw new Error(`entry.png check failed: ${message}`);
+function artworkPath(): string {
+  return join(HERE, ARTWORK);
 }
 
-// Read the poster in and confirm it is a real PNG of the size the
-// bounty asks for. A PNG keeps its width in bytes 16..19 and its height
-// in bytes 20..23, both big-endian, so those four bytes each are enough
-// to measure the picture without decoding a single pixel.
-function loadPoster(): Buffer {
-  const bytes = readFileSync(posterPath());
-  if (bytes.length > BYTE_LIMIT) {
-    fail(`is ${bytes.length} bytes, over the ${BYTE_LIMIT} byte limit`);
+// Peek at just the first 24 bytes of the file: the 8-byte signature, the
+// IHDR chunk's length (4 bytes) and type (4 bytes), then the width and
+// height (4 bytes each, big-endian). Enough to prove the picture's shape
+// without loading the whole file.
+function readHeader(path: string): Buffer {
+  const fd = openSync(path, "r");
+  try {
+    const head = Buffer.alloc(HEADER_LEN);
+    const got = readSync(fd, head, 0, HEADER_LEN, 0);
+    if (got < HEADER_LEN) {
+      abort(`file is only ${got} bytes, too short to be a PNG`);
+    }
+    return head;
+  } finally {
+    closeSync(fd);
   }
-  if (bytes.length < 24 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    fail("is not a PNG file");
+}
+
+function validateArtwork(path: string): void {
+  if (!existsSync(path)) {
+    abort(`missing file: ${path}`);
   }
-  const width = bytes.readUInt32BE(16);
-  const height = bytes.readUInt32BE(20);
-  if (width !== SIDE_PX || height !== SIDE_PX) {
-    fail(`is ${width} by ${height}, not ${SIDE_PX} by ${SIDE_PX}`);
+  const size = statSync(path).size;
+  if (size > MAX_FILE_BYTES) {
+    abort(`file is ${size} bytes, above the ${MAX_FILE_BYTES}-byte cap`);
   }
-  return bytes;
+  const head = readHeader(path);
+  for (let i = 0; i < PNG_MAGIC.length; i++) {
+    if (head[i] !== PNG_MAGIC[i]) {
+      abort("file does not start with a PNG signature");
+    }
+  }
+  if (head.toString("ascii", 12, 16) !== "IHDR") {
+    abort("first chunk is not IHDR, so this is not a standard PNG");
+  }
+  const width = head.readUInt32BE(16);
+  const height = head.readUInt32BE(20);
+  if (width !== EXPECTED_EDGE || height !== EXPECTED_EDGE) {
+    abort(
+      `picture is ${width}x${height}px, expected ${EXPECTED_EDGE}x${EXPECTED_EDGE}px`,
+    );
+  }
 }
 
 function main(): void {
-  const bytes = loadPoster();
-  const folder = outputFolder();
-  mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, POSTER), bytes);
-  console.log(`wrote ${join(folder, POSTER)} (${bytes.length} bytes)`);
+  const source = artworkPath();
+  validateArtwork(source);
+  const destDir = targetDir();
+  mkdirSync(destDir, { recursive: true });
+  const dest = join(destDir, ARTWORK);
+  copyFileSync(source, dest);
+  console.log(`copied ${ARTWORK} (${statSync(dest).size} bytes) to ${dest}`);
 }
 
 main();
